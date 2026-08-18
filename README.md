@@ -74,92 +74,64 @@ $env:HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES = "newapi/,openclaw/,upstreamops/"
 
 ## 安装教程
 
-### 方式一：从 GitHub 安装
+### 方式一：DSH WebUI 一键安装（推荐）
 
-要求：Node.js 20+、pnpm 9+，以及一个可用的 DSH Web Profile。
+如果已安装 DSH 插件市场：
 
-先克隆插件仓库：
+1. 打开 DSH WebUI
+2. 进入 **设置 → 插件市场**
+3. 搜索 `http-request-dsh-plugin`
+4. 点击 **安装**
+5. 等待安装完成；如果页面出现重启提示，按提示重启 DSH
 
-```powershell
-git clone https://github.com/gao-gao-zai/http-request-dsh-plugin.git E:\\DeepSeekHarness\\HTTPTOOL
-```
+插件市场会自动完成依赖安装、Profile 注册和 bundle 挂载，不需要手动编辑 `package.json` 或 `cordis.patch.yml`。
 
-DSH Web Profile 的配置文件通常位于：
+插件是否能在市场搜索到，取决于它是否已被市场目录收录。如果目录尚未同步，可以使用下面的一键 CLI 安装方式。
 
-```text
-C:\\Users\\<你的用户名>\\.dsh\\profiles\\web\\package.json
-```
+### 方式二：DSH CLI 一键安装
 
-在 `dependencies` 中添加插件，并将包名加入 `dsh.profile.bundles`：
-
-```json
-{
-  "dependencies": {
-    "http-request-dsh-plugin": "git+https://github.com/gao-gao-zai/http-request-dsh-plugin.git#master"
-  },
-  "dsh": {
-    "profile": {
-      "bundles": [
-        "http-request-dsh-plugin"
-      ]
-    }
-  }
-}
-```
-
-然后在 Profile 目录执行：
+DSH 会自动修改目标 Profile、安装依赖并注册 bundle：
 
 ```powershell
-cd C:\\Users\\<你的用户名>\\.dsh\\profiles\\web
-pnpm install
+dsh plugin --profile web add github:gao-gao-zai/http-request-dsh-plugin
 ```
 
-重启 DSH。启动时 Profile 会读取插件的 `dsh.bundle.patch`，自动挂载 `http-request-native` 行。
+其中：
 
-### 方式二：本地开发链接
+- `web` 是目标 Profile 名称；如果使用其他 Profile，请替换它
+- `github:gao-gao-zai/http-request-dsh-plugin` 是本仓库的 GitHub 安装标识
+- 不需要手动执行 `git clone`
+- 不需要手动编辑 Profile 配置文件
 
-适合修改源码并立即重新安装验证：
+安装完成后刷新 WebUI；如果 DSH 提示需要重启，则重启 DSH 使新 bundle 生效。
+
+### 方式三：本地开发
+
+本地开发时才需要把源码目录作为 `link:` 依赖。先克隆或打开仓库目录，然后执行：
 
 ```powershell
-cd E:\\DeepSeekHarness\\HTTPTOOL
 pnpm install
 pnpm run check
 ```
 
-然后在 Web Profile 的 `package.json` 中使用本地链接：
-
-```json
-{
-  "dependencies": {
-    "http-request-dsh-plugin": "link:E:/DeepSeekHarness/HTTPTOOL"
-  },
-  "dsh": {
-    "profile": {
-      "bundles": [
-        "http-request-dsh-plugin"
-      ]
-    }
-  }
-}
-```
-
-再执行：
+接着使用 DSH 的本地安装命令：
 
 ```powershell
-cd C:\\Users\\<你的用户名>\\.dsh\\profiles\\web
-pnpm install
+dsh plugin --profile web add <PLUGIN_DIR>
 ```
+
+将 `<PLUGIN_DIR>` 替换为本地插件目录。这个方式只适合开发和调试，普通用户应使用 WebUI 或 CLI 一键安装。
 
 ### 安装后验证
 
-重启 DSH 后依次检查：
+重启或刷新 DSH 后依次检查：
 
 1. 工具目录中出现 `http_request`
 2. `Settings > Plugins > http-request-mcp` 中出现 `credentialPrefixes`
 3. Skill 目录中出现 `http-request-tool`
 4. 调用工具后结果是纯文本 JSON，而不是对象或 MCP 内容块
 
-本插件是纯 DSH Plugin，不需要注册 MCP Server，也不需要启动 `src/index.js` 之类的 MCP 进程。
+本插件是纯 DSH Plugin，不需要注册 MCP Server，也不需要启动 MCP 进程。
 
 ## 开发检查
 
