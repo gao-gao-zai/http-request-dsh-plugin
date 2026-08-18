@@ -1,16 +1,22 @@
 import { createWriteStream } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { homedir } from "node:os";
 import { spawn } from "node:child_process";
 import { ProxyAgent, fetch } from "undici";
 import { settingsNamespace } from "@deepseek-ai/dsh-settings";
 import z from "@deepseek-ai/schemastery";
 
 const DEFAULT_PREFIXES = ["newapi/", "openclaw/", "upstreamops/"];
-const DEFAULT_OUTPUT_DIR = "E:\\OpenClaw\\mcp-outputs";
+const DEFAULT_MAX_CHARS = 2_048;
+const DEFAULT_MAX_CHARS_LIMIT = 200_000;
+const ABSOLUTE_MAX_CHARS_LIMIT = 1_000_000;
+const DEFAULT_OUTPUT_DIR = path.resolve(process.env.DSH_HOME || path.join(homedir(), ".dsh"), "http-request-outputs");
 const NS = settingsNamespace("http-request-mcp");
 const SETTINGS_SCHEMA = z.object({
   credentialPrefixes: z.array(z.string()).default(DEFAULT_PREFIXES),
+  defaultMaxChars: z.number().default(DEFAULT_MAX_CHARS),
+  maxCharsLimit: z.number().default(DEFAULT_MAX_CHARS_LIMIT),
 });
 const SENSITIVE = /(authorization|cookie|set-cookie|api[-_]?key|token|secret|password|passwd|access[-_]?token|refresh[-_]?token|key)$/i;
 
@@ -45,6 +51,21 @@ function getPrefixes(settings) {
   } catch {}
   const env = String(process.env.HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES || "").split(",").map((x) => x.trim()).filter(Boolean);
   return env.length ? env : DEFAULT_PREFIXES;
+}
+
+function nonNegativeInteger(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : fallback;
+}
+
+function getReturnLimits(settings) {
+  let config;
+  try { config = settings?.get(NS); } catch {}
+  const configuredLimit = nonNegativeInteger(config?.maxCharsLimit, DEFAULT_MAX_CHARS_LIMIT);
+  const maxCharsLimit = Math.min(ABSOLUTE_MAX_CHARS_LIMIT, configuredLimit);
+  const configuredDefault = nonNegativeInteger(config?.defaultMaxChars, DEFAULT_MAX_CHARS);
+  const defaultMaxChars = Math.min(maxCharsLimit, configuredDefault);
+  return { defaultMaxChars, maxCharsLimit };
 }
 
 function assertCredentialTarget(target, prefixes) {
@@ -152,7 +173,11 @@ export const inject = ["tools"];
 export function apply(ctx, entryConfig) {
   const settings = ctx.get("settings");
   if (settings) settings.register(NS, SETTINGS_SCHEMA, {
-    base: entryConfig?.credentialPrefixes ? { credentialPrefixes: entryConfig.credentialPrefixes } : undefined,
+    base: {
+      ...(entryConfig?.credentialPrefixes ? { credentialPrefixes: entryConfig.credentialPrefixes } : {}),
+      ...(entryConfig?.defaultMaxChars !== undefined ? { defaultMaxChars: entryConfig.defaultMaxChars } : {}),
+      ...(entryConfig?.maxCharsLimit !== undefined ? { maxCharsLimit: entryConfig.maxCharsLimit } : {}),
+    },
     applies: "live",
   });
 
@@ -168,7 +193,7 @@ export function apply(ctx, entryConfig) {
         queryFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
         bodyFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
         proxy: { type: "string", default: "none" }, timeoutMs: { type: "integer", default: 30000 }, showHeaders: { type: "boolean", default: false },
-        maxChars: { type: "integer", default: 2048 }, maxResponseBytes: { type: "integer" }, outputFile: { type: "string", default: "" },
+        maxChars: { type: "integer" }, maxResponseBytes: { type: "integer" }, outputFile: { type: "string", default: "" },
       },
       required: ["url"],
     },
@@ -190,10 +215,13 @@ export function apply(ctx, entryConfig) {
         const proxy = proxyFor(url, args.proxy || "none"); proxyMode = proxy.proxyMode;
         timer = setTimeout(() => controller.abort(), Math.min(120000, Math.max(1, Number(args.timeoutMs || 30000))));
         const response = await fetch(url, { method, headers, body: ["GET", "HEAD"].includes(method) ? undefined : body, dispatcher: proxy.dispatcher, signal: controller.signal, redirect: "follow" });
-        const bytes = new Uint8Array(await response.arrayBuffer()); const maxChars = Math.min(200000, Math.max(0, Number(args.maxChars ?? (args.maxResponseBytes ? Math.floor(args.maxResponseBytes / 4) : 2048))));
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const returnLimits = getReturnLimits(settings);
+        const requestedMaxChars = args.maxChars ?? (args.maxResponseBytes ? Math.floor(args.maxResponseBytes / 4) : returnLimits.defaultMaxChars);
+        const maxChars = Math.min(returnLimits.maxCharsLimit, nonNegativeInteger(requestedMaxChars, returnLimits.defaultMaxChars));
         const text = new TextDecoder().decode(bytes); const shown = text.slice(0, maxChars); let preview = shown;
         if (shown.length === text.length && /application\/json|\+json/i.test(response.headers.get("content-type") || "")) { try { preview = redact(JSON.parse(shown)); } catch {} }
-        const savedTo = await saveResponse(bytes, args.outputFile); const result = { ok: response.ok, status: response.status, statusText: response.statusText, body: preview, truncated: text.length > maxChars, bodyShownChars: shown.length, bytesRead: bytes.length, elapsedMs: Date.now() - startedAt, proxyMode, credentialReferencesApplied: { headers: (args.headersFromCredential || []).length, query: (args.queryFromCredential || []).length, body: (args.bodyFromCredential || []).length } };
+        const savedTo = await saveResponse(bytes, args.outputFile); const result = { ok: response.ok, status: response.status, statusText: response.statusText, body: preview, truncated: text.length > maxChars, bodyShownChars: shown.length, maxCharsApplied: maxChars, maxCharsLimit: returnLimits.maxCharsLimit, bytesRead: bytes.length, elapsedMs: Date.now() - startedAt, proxyMode, credentialReferencesApplied: { headers: (args.headersFromCredential || []).length, query: (args.queryFromCredential || []).length, body: (args.bodyFromCredential || []).length } };
         if (savedTo) { result.savedTo = savedTo; result.bytesWritten = bytes.length; }
         if (args.showHeaders) result.headers = headersObject(response.headers);
         return JSON.stringify(result, null, 2);
@@ -214,6 +242,8 @@ export function apply(ctx, entryConfig) {
       "# http_request 工具",
       "",
       "`http_request` 是原生 DSH HTTP(S) 请求工具，不经过 MCP 桥接，始终返回纯文本 JSON。",
+      "",
+      "返回限制：单次请求可传 `maxChars`；不传时使用 Settings 的 `defaultMaxChars`。在 **Settings > Plugins > http-request-mcp** 中修改 `defaultMaxChars` 和 `maxCharsLimit` 可配置默认返回长度与人工上限。`maxCharsLimit` 默认 200000，内部绝对上限为 1000000。指定 `outputFile` 时，完整响应仍会保存到文件。",
       "",
       "支持 `method`、`url`、`headers`、`query`、`body`、`proxy`、`timeoutMs`、`showHeaders`、`maxChars`、`outputFile`，以及 Windows Credential Manager 的 `headersFromCredential`、`queryFromCredential`、`bodyFromCredential`。",
       "",

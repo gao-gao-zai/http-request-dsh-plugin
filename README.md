@@ -30,7 +30,7 @@
   "proxy": "none",
   "timeoutMs": 30000,
   "showHeaders": false,
-  "maxChars": 2048,
+  "maxChars": 10000,
   "outputFile": ""
 }
 ```
@@ -44,7 +44,30 @@
 
 工具的 canonical output 类型固定为 `string`，并由 Native render 输出一个 `text` block。成功、HTTP 非 2xx、超时和异常都会返回合法 JSON 文本。
 
-## Credential Manager 白名单
+## 返回限制
+
+单次请求可以通过 `maxChars` 设置返回预览字符数，也可以使用 `maxResponseBytes` 兼容字段估算字符数：
+
+```json
+{
+  "url": "https://example.com",
+  "maxChars": 10000
+}
+```
+
+不传 `maxChars` 时，插件使用 Settings 中的 `defaultMaxChars`。返回上限可以在 DSH Web GUI 的 **Settings > Plugins > http-request-mcp** 中修改：
+
+```json
+{
+  "defaultMaxChars": 2048,
+  "maxCharsLimit": 200000
+}
+```
+
+`maxCharsLimit` 是人工配置的上限，单次请求传入的 `maxChars` 不能超过它。插件还保留 `1000000` 字符的内部绝对安全上限；设置超过该值时会自动按 `1000000` 处理。修改 Settings 后实时生效。
+
+即使返回预览被截断，指定 `outputFile` 仍会保存完整响应体。
+
 
 默认允许的 target 前缀：
 

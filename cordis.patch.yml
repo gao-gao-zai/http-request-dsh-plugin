@@ -8,3 +8,5 @@
           - newapi/
           - openclaw/
           - upstreamops/
+        defaultMaxChars: 2048
+        maxCharsLimit: 200000
