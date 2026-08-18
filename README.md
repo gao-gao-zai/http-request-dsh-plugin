@@ -74,21 +74,7 @@ $env:HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES = "newapi/,openclaw/,upstreamops/"
 
 ## 安装教程
 
-### 方式一：DSH WebUI 一键安装（推荐）
-
-如果已安装 DSH 插件市场：
-
-1. 打开 DSH WebUI
-2. 进入 **设置 → 插件市场**
-3. 搜索 `http-request-dsh-plugin`
-4. 点击 **安装**
-5. 等待安装完成；如果页面出现重启提示，按提示重启 DSH
-
-插件市场会自动完成依赖安装、Profile 注册和 bundle 挂载，不需要手动编辑 `package.json` 或 `cordis.patch.yml`。
-
-WebUI 的搜索列表来自插件市场目录；只有被目录收录后，才能通过搜索卡片点击安装。如果目录尚未同步，可以直接使用下面的 DSH CLI 一键安装。
-
-### 方式二：DSH CLI 一键安装
+### 方式一：DSH CLI 一键安装
 
 DSH 会自动修改目标 Profile、安装依赖并注册 bundle：
 
@@ -107,7 +93,7 @@ dsh plugin --profile web add github:gao-gao-zai/http-request-dsh-plugin
 
 安装完成后刷新 WebUI；如果 DSH 提示需要重启，则重启 DSH 使新 bundle 生效。
 
-### 方式三：本地开发
+### 方式二：本地开发
 
 本地开发时才需要把源码目录作为 `link:` 依赖。先克隆或打开仓库目录，然后执行：
 
@@ -122,7 +108,7 @@ pnpm run check
 dsh plugin --profile web add <PLUGIN_DIR>
 ```
 
-将 `<PLUGIN_DIR>` 替换为本地插件目录。这个方式只适合开发和调试，普通用户应使用 WebUI 或 CLI 一键安装。
+将 `<PLUGIN_DIR>` 替换为本地插件目录。这个方式只适合开发和调试，普通用户应使用上面的 GitHub CLI 安装方式。
 
 ### 安装后验证
 
