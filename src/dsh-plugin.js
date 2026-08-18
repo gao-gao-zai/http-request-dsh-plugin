@@ -171,14 +171,20 @@ export const name = "http-request-native";
 export const inject = ["tools"];
 
 export function apply(ctx, entryConfig) {
-  const settings = ctx.get("settings");
-  if (settings) settings.register(NS, SETTINGS_SCHEMA, {
-    base: {
-      ...(entryConfig?.credentialPrefixes ? { credentialPrefixes: entryConfig.credentialPrefixes } : {}),
-      ...(entryConfig?.defaultMaxChars !== undefined ? { defaultMaxChars: entryConfig.defaultMaxChars } : {}),
-      ...(entryConfig?.maxCharsLimit !== undefined ? { maxCharsLimit: entryConfig.maxCharsLimit } : {}),
-    },
-    applies: "live",
+  let settings;
+  ctx.inject(["settings"], (sctx) => {
+    settings = sctx.settings;
+    sctx.settings.register(NS, SETTINGS_SCHEMA, {
+      base: {
+        ...(entryConfig?.credentialPrefixes ? { credentialPrefixes: entryConfig.credentialPrefixes } : {}),
+        ...(entryConfig?.defaultMaxChars !== undefined ? { defaultMaxChars: entryConfig.defaultMaxChars } : {}),
+        ...(entryConfig?.maxCharsLimit !== undefined ? { maxCharsLimit: entryConfig.maxCharsLimit } : {}),
+      },
+      applies: "live",
+    });
+    sctx.effect(() => () => {
+      if (settings === sctx.settings) settings = undefined;
+    });
   });
 
   const tool = {
