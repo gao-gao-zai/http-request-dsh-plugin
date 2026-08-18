@@ -93,22 +93,28 @@ dsh plugin --profile web add github:gao-gao-zai/http-request-dsh-plugin
 
 安装完成后刷新 WebUI；如果 DSH 提示需要重启，则重启 DSH 使新 bundle 生效。
 
-### 方式二：本地开发
+### 方式二：克隆仓库后本地安装
 
-本地开发时才需要把源码目录作为 `link:` 依赖。先克隆或打开仓库目录，然后执行：
-
-```powershell
-pnpm install
-pnpm run check
-```
-
-接着使用 DSH 的本地安装命令：
+如果希望保留源码、离线查看或自行修改，可以先克隆仓库，再让 DSH 从本地目录安装：
 
 ```powershell
-dsh plugin --profile web add <PLUGIN_DIR>
+$PLUGIN_DIR = Join-Path (Get-Location) "http-request-dsh-plugin"
+git clone https://github.com/gao-gao-zai/http-request-dsh-plugin.git $PLUGIN_DIR
+pnpm --dir $PLUGIN_DIR install
+pnpm --dir $PLUGIN_DIR run check
+dsh plugin --profile web add $PLUGIN_DIR
 ```
 
-将 `<PLUGIN_DIR>` 替换为本地插件目录。这个方式只适合开发和调试，普通用户应使用上面的 GitHub CLI 安装方式。
+`$PLUGIN_DIR` 可以是任意本地目录。DSH 会把这个目录作为本地依赖安装到 `web` Profile，并自动注册 bundle，不需要手动编辑 Profile 配置文件。
+
+如果之后修改了源码，重新执行：
+
+```powershell
+pnpm --dir $PLUGIN_DIR run check
+dsh plugin --profile web add $PLUGIN_DIR
+```
+
+这个方式也适合本地开发和调试；普通安装可直接使用上面的 GitHub CLI 方式。
 
 ### 安装后验证
 
