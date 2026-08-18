@@ -86,7 +86,7 @@ $env:HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES = "newapi/,openclaw/,upstreamops/"
 
 插件市场会自动完成依赖安装、Profile 注册和 bundle 挂载，不需要手动编辑 `package.json` 或 `cordis.patch.yml`。
 
-插件是否能在市场搜索到，取决于它是否已被市场目录收录。如果目录尚未同步，可以使用下面的一键 CLI 安装方式。
+WebUI 的搜索列表来自插件市场目录；只有被目录收录后，才能通过搜索卡片点击安装。如果目录尚未同步，可以直接使用下面的 DSH CLI 一键安装。
 
 ### 方式二：DSH CLI 一键安装
 
@@ -95,6 +95,8 @@ DSH 会自动修改目标 Profile、安装依赖并注册 bundle：
 ```powershell
 dsh plugin --profile web add github:gao-gao-zai/http-request-dsh-plugin
 ```
+
+这个命令**不要求先克隆仓库**。其中 `github:gao-gao-zai/http-request-dsh-plugin` 是 pnpm 支持的 GitHub shorthand，DSH 会将它交给 pnpm 直接下载并安装。
 
 其中：
 
