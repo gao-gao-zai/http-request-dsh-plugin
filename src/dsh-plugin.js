@@ -1,0 +1,229 @@
+import { createWriteStream } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { ProxyAgent, fetch } from "undici";
+import { settingsNamespace } from "@deepseek-ai/dsh-settings";
+import z from "@deepseek-ai/schemastery";
+
+const DEFAULT_PREFIXES = ["newapi/", "openclaw/", "upstreamops/"];
+const DEFAULT_OUTPUT_DIR = "E:\\OpenClaw\\mcp-outputs";
+const NS = settingsNamespace("http-request-mcp");
+const SETTINGS_SCHEMA = z.object({
+  credentialPrefixes: z.array(z.string()).default(DEFAULT_PREFIXES),
+});
+const SENSITIVE = /(authorization|cookie|set-cookie|api[-_]?key|token|secret|password|passwd|access[-_]?token|refresh[-_]?token|key)$/i;
+
+function redact(value) {
+  if (Array.isArray(value)) return value.map(redact);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) out[key] = SENSITIVE.test(key) ? "***" : redact(item);
+    return out;
+  }
+  return value;
+}
+
+function headersObject(headers) {
+  const result = {};
+  for (const [key, value] of headers.entries()) result[key] = value;
+  return redact(result);
+}
+
+function normalizeHeaders(headers) {
+  const result = {};
+  for (const [key, value] of Object.entries(headers || {})) {
+    if (value !== undefined && value !== null) result[String(key)] = String(value);
+  }
+  return result;
+}
+
+function getPrefixes(settings) {
+  try {
+    const value = settings?.get(NS);
+    if (Array.isArray(value?.credentialPrefixes) && value.credentialPrefixes.length) return value.credentialPrefixes;
+  } catch {}
+  const env = String(process.env.HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES || "").split(",").map((x) => x.trim()).filter(Boolean);
+  return env.length ? env : DEFAULT_PREFIXES;
+}
+
+function assertCredentialTarget(target, prefixes) {
+  if (!target || typeof target !== "string") throw new Error("Credential target is required.");
+  if (!prefixes.some((prefix) => target.startsWith(prefix))) {
+    throw new Error("Credential target is not allowed: " + target + ". Allowed prefixes: " + prefixes.join(", "));
+  }
+}
+
+async function readCredential(target, prefixes) {
+  assertCredentialTarget(target, prefixes);
+  if (process.platform !== "win32") throw new Error("Windows Credential Manager references are only supported on Windows.");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$target = $env:HTTP_REQUEST_MCP_CREDENTIAL_TARGET",
+    "$source = @'",
+    "using System; using System.Runtime.InteropServices;",
+    "public static class CredMan {",
+    "[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL {",
+    "public UInt32 Flags; public UInt32 Type; public string TargetName; public string Comment;",
+    "public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public UInt32 CredentialBlobSize;",
+    "public IntPtr CredentialBlob; public UInt32 Persist; public UInt32 AttributeCount; public IntPtr Attributes;",
+    "public string TargetAlias; public string UserName; }",
+    "[DllImport(\"advapi32.dll\", EntryPoint=\"CredReadW\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredRead(string target, UInt32 type, UInt32 reservedFlag, out IntPtr credentialPtr);",
+    "[DllImport(\"advapi32.dll\", EntryPoint=\"CredFree\", SetLastError=true)] public static extern void CredFree(IntPtr buffer);",
+    "}",
+    "'@",
+    "Add-Type -TypeDefinition $source -ErrorAction SilentlyContinue | Out-Null",
+    "$ptr = [IntPtr]::Zero",
+    "if (-not [CredMan]::CredRead($target, 1, 0, [ref]$ptr)) { throw \"Credential not found or unreadable: $target\" }",
+    "try {",
+    "  $cred = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [type][CredMan+CREDENTIAL])",
+    "  $bytes = New-Object byte[] $cred.CredentialBlobSize",
+    "  if ($cred.CredentialBlobSize -gt 0) { [Runtime.InteropServices.Marshal]::Copy($cred.CredentialBlob, $bytes, 0, $cred.CredentialBlobSize) }",
+    "  [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Text.Encoding]::Unicode.GetString($bytes).TrimEnd([char]0)))",
+    "} finally { if ($ptr -ne [IntPtr]::Zero) { [CredMan]::CredFree($ptr) } }",
+  ].join("\n");
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+      env: { ...process.env, HTTP_REQUEST_MCP_CREDENTIAL_TARGET: target }, windowsHide: true,
+    });
+    let stdout = ""; let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", (code) => code === 0 ? resolve(stdout) : reject(new Error(stderr.trim() || "Credential lookup failed: " + code)));
+  });
+  const encoded = String(result).trim().split(/\r?\n/).filter(Boolean).at(-1);
+  if (!encoded) throw new Error("Credential returned no secret: " + target);
+  return Buffer.from(encoded, "base64").toString("utf8");
+}
+
+async function applyCredentials(input, prefixes) {
+  const headers = normalizeHeaders(input.headers);
+  for (const ref of input.headersFromCredential || []) headers[String(ref.header)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
+  const query = { ...(input.query || {}) };
+  for (const ref of input.queryFromCredential || []) query[String(ref.name)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
+  let body = input.body;
+  for (const ref of input.bodyFromCredential || []) {
+    if (!Array.isArray(ref.path) || !ref.path.length) throw new Error("bodyFromCredential.path must be a non-empty string array.");
+    body = body && typeof body === "object" && !Array.isArray(body) ? structuredClone(body) : {};
+    let cursor = body;
+    for (const key of ref.path.slice(0, -1)) { if (!cursor[key] || typeof cursor[key] !== "object") cursor[key] = {}; cursor = cursor[key]; }
+    cursor[ref.path.at(-1)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
+  }
+  return { headers, query, body };
+}
+
+function addQuery(url, query) {
+  const parsed = new URL(url);
+  for (const [key, value] of Object.entries(query || {})) {
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value)) for (const item of value) parsed.searchParams.append(key, String(item));
+    else parsed.searchParams.set(key, String(value));
+  }
+  return parsed;
+}
+
+function proxyFor(url, mode) {
+  if (!mode || mode === "none") return { dispatcher: undefined, proxyMode: "none" };
+  const noProxy = String(process.env.NO_PROXY || process.env.no_proxy || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (mode === "system") {
+    if (noProxy.some((x) => x === "*" || url.hostname === x || url.hostname.endsWith("." + x))) return { dispatcher: undefined, proxyMode: "system:none" };
+    const proxy = url.protocol === "https:" ? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) : (process.env.HTTP_PROXY || process.env.http_proxy);
+    return proxy ? { dispatcher: new ProxyAgent(proxy), proxyMode: "system" } : { dispatcher: undefined, proxyMode: "system:none" };
+  }
+  if (/^https?:\/\//i.test(mode)) return { dispatcher: new ProxyAgent(mode), proxyMode: "manual" };
+  throw new Error("Invalid proxy. Use none, system, or an http(s) proxy URL.");
+}
+
+async function saveResponse(bytes, outputFile) {
+  if (!outputFile) return undefined;
+  const savedTo = path.isAbsolute(outputFile) ? path.resolve(outputFile) : path.resolve(process.env.HTTP_REQUEST_MCP_OUTPUT_DIR || DEFAULT_OUTPUT_DIR, outputFile);
+  await mkdir(path.dirname(savedTo), { recursive: true });
+  await new Promise((resolve, reject) => {
+    const stream = createWriteStream(savedTo);
+    stream.on("error", reject); stream.on("finish", resolve); stream.end(Buffer.from(bytes));
+  });
+  return savedTo;
+}
+
+export const name = "http-request-native";
+export const inject = ["tools"];
+
+export function apply(ctx, entryConfig) {
+  const settings = ctx.get("settings");
+  if (settings) settings.register(NS, SETTINGS_SCHEMA, {
+    base: entryConfig?.credentialPrefixes ? { credentialPrefixes: entryConfig.credentialPrefixes } : undefined,
+    applies: "live",
+  });
+
+  const tool = {
+    name: "http_request",
+    description: "Send one HTTP(S) request directly from DSH. Always returns one plain JSON string. Credential whitelist: Settings > Plugins > http-request-mcp.",
+    parameters: {
+      type: "object",
+      properties: {
+        method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"], default: "GET" },
+        url: { type: "string" }, headers: { type: "object", additionalProperties: true, default: {} }, query: { type: "object", additionalProperties: true, default: {} }, body: {},
+        headersFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
+        queryFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
+        bodyFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
+        proxy: { type: "string", default: "none" }, timeoutMs: { type: "integer", default: 30000 }, showHeaders: { type: "boolean", default: false },
+        maxChars: { type: "integer", default: 2048 }, maxResponseBytes: { type: "integer" }, outputFile: { type: "string", default: "" },
+      },
+      required: ["url"],
+    },
+    output: { schema: { type: "string" }, render(_args, value) { return [{ type: "text", text: value }]; } },
+    timeoutMs: 125000,
+    async execute(args, exec) {
+      const startedAt = Date.now(); let proxyMode = "none"; let timer;
+      const controller = new AbortController(); const abort = () => controller.abort(); exec.signal?.addEventListener("abort", abort, { once: true });
+      try {
+        const initial = new URL(args.url);
+        if (!["http:", "https:"].includes(initial.protocol)) throw new Error("Only HTTP and HTTPS URLs are supported.");
+        const prefixes = getPrefixes(settings); const applied = await applyCredentials(args, prefixes); const url = addQuery(args.url, applied.query);
+        const headers = applied.headers; let body = applied.body;
+        const method = String(args.method || "GET").toUpperCase();
+        if (body !== undefined && body !== null && !["GET", "HEAD"].includes(method) && typeof body !== "string") {
+          if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) headers["content-type"] = "application/json";
+          body = JSON.stringify(body);
+        }
+        const proxy = proxyFor(url, args.proxy || "none"); proxyMode = proxy.proxyMode;
+        timer = setTimeout(() => controller.abort(), Math.min(120000, Math.max(1, Number(args.timeoutMs || 30000))));
+        const response = await fetch(url, { method, headers, body: ["GET", "HEAD"].includes(method) ? undefined : body, dispatcher: proxy.dispatcher, signal: controller.signal, redirect: "follow" });
+        const bytes = new Uint8Array(await response.arrayBuffer()); const maxChars = Math.min(200000, Math.max(0, Number(args.maxChars ?? (args.maxResponseBytes ? Math.floor(args.maxResponseBytes / 4) : 2048))));
+        const text = new TextDecoder().decode(bytes); const shown = text.slice(0, maxChars); let preview = shown;
+        if (shown.length === text.length && /application\/json|\+json/i.test(response.headers.get("content-type") || "")) { try { preview = redact(JSON.parse(shown)); } catch {} }
+        const savedTo = await saveResponse(bytes, args.outputFile); const result = { ok: response.ok, status: response.status, statusText: response.statusText, body: preview, truncated: text.length > maxChars, bodyShownChars: shown.length, bytesRead: bytes.length, elapsedMs: Date.now() - startedAt, proxyMode, credentialReferencesApplied: { headers: (args.headersFromCredential || []).length, query: (args.queryFromCredential || []).length, body: (args.bodyFromCredential || []).length } };
+        if (savedTo) { result.savedTo = savedTo; result.bytesWritten = bytes.length; }
+        if (args.showHeaders) result.headers = headersObject(response.headers);
+        return JSON.stringify(result, null, 2);
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: error?.name === "AbortError" ? "Request timeout" : String(error?.message || error), elapsedMs: Date.now() - startedAt, proxyMode }, null, 2);
+      } finally { if (timer) clearTimeout(timer); exec.signal?.removeEventListener("abort", abort); }
+    },
+  };
+  ctx.effect(() => ctx.tools.register(tool), "http-request-dsh-plugin: register http_request");
+
+  const skills = ctx.get("skills");
+  if (skills) ctx.effect(() => skills.register({
+    name: "http-request-tool",
+    description: "介绍 http_request 工具的使用方法和凭据白名单配置方式",
+    source: "bundled",
+    invocation: { modelInvocable: true, userInvocable: true },
+    content: [
+      "# http_request 工具",
+      "",
+      "`http_request` 是原生 DSH HTTP(S) 请求工具，不经过 MCP 桥接，始终返回纯文本 JSON。",
+      "",
+      "支持 `method`、`url`、`headers`、`query`、`body`、`proxy`、`timeoutMs`、`showHeaders`、`maxChars`、`outputFile`，以及 Windows Credential Manager 的 `headersFromCredential`、`queryFromCredential`、`bodyFromCredential`。",
+      "",
+      "## 修改凭据白名单",
+      "",
+      "默认前缀是 `newapi/`、`openclaw/`、`upstreamops/`。进入 DSH Web GUI 的 **Settings > Plugins > http-request-mcp**，修改 `credentialPrefixes` 字符串数组，保存后按 `live` 设置立即生效，并持久化到配置文件。",
+      "",
+      "也可以使用环境变量 `HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES`，值为逗号分隔的前缀列表。Settings 配置优先于环境变量。",
+      "",
+      "只有以允许前缀开头的 Credential Manager target 才能被读取；未通过白名单的请求会返回 JSON 错误，不会读取或发送秘密。",
+    ].join("\n"),
+  }), "http-request-dsh-plugin: register skill");
+}

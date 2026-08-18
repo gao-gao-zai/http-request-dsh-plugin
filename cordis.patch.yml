@@ -1,0 +1,10 @@
+# Native DSH http_request tool bundle
+# Registers the tool and its usage/configuration skill without an MCP bridge.
+- insert:
+    - id: http-request-native
+      name: http-request-dsh-plugin
+      config:
+        credentialPrefixes:
+          - newapi/
+          - openclaw/
+          - upstreamops/

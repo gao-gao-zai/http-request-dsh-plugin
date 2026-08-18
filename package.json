@@ -1,0 +1,31 @@
+{
+  "name": "http-request-dsh-plugin",
+  "version": "1.0.0",
+  "description": "Native DSH http_request tool with configurable credential whitelist and usage skill.",
+  "type": "module",
+  "exports": {
+    ".": "./src/dsh-plugin.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "check": "node --check src/dsh-plugin.js"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "http",
+    "request"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@deepseek-ai/dsh-settings": "0.1.0-rc.7",
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "undici": "^8.10.0"
+  }
+}
