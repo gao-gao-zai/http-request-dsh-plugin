@@ -72,9 +72,61 @@ $env:HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES = "newapi/,openclaw/,upstreamops/"
 
 只有 target 以允许的前缀开头时，插件才会访问 Windows Credential Manager。未通过白名单的请求会返回 JSON 错误，不会读取或发送秘密。
 
-## 安装到 DSH Profile
+## 安装教程
 
-在 Profile 的 `package.json` 中添加本地或 npm 依赖，并把包名加入 `dsh.profile.bundles`：
+### 方式一：从 GitHub 安装
+
+要求：Node.js 20+、pnpm 9+，以及一个可用的 DSH Web Profile。
+
+先克隆插件仓库：
+
+```powershell
+git clone https://github.com/gao-gao-zai/http-request-dsh-plugin.git E:\\DeepSeekHarness\\HTTPTOOL
+```
+
+DSH Web Profile 的配置文件通常位于：
+
+```text
+C:\\Users\\<你的用户名>\\.dsh\\profiles\\web\\package.json
+```
+
+在 `dependencies` 中添加插件，并将包名加入 `dsh.profile.bundles`：
+
+```json
+{
+  "dependencies": {
+    "http-request-dsh-plugin": "git+https://github.com/gao-gao-zai/http-request-dsh-plugin.git#master"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "http-request-dsh-plugin"
+      ]
+    }
+  }
+}
+```
+
+然后在 Profile 目录执行：
+
+```powershell
+cd C:\\Users\\<你的用户名>\\.dsh\\profiles\\web
+pnpm install
+```
+
+重启 DSH。启动时 Profile 会读取插件的 `dsh.bundle.patch`，自动挂载 `http-request-native` 行。
+
+### 方式二：本地开发链接
+
+适合修改源码并立即重新安装验证：
+
+```powershell
+cd E:\\DeepSeekHarness\\HTTPTOOL
+pnpm install
+pnpm run check
+```
+
+然后在 Web Profile 的 `package.json` 中使用本地链接：
 
 ```json
 {
@@ -91,13 +143,23 @@ $env:HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES = "newapi/,openclaw/,upstreamops/"
 }
 ```
 
-然后执行：
+再执行：
 
 ```powershell
+cd C:\\Users\\<你的用户名>\\.dsh\\profiles\\web
 pnpm install
 ```
 
-重启 DSH 后，bundle patch 会自动挂载插件。
+### 安装后验证
+
+重启 DSH 后依次检查：
+
+1. 工具目录中出现 `http_request`
+2. `Settings > Plugins > http-request-mcp` 中出现 `credentialPrefixes`
+3. Skill 目录中出现 `http-request-tool`
+4. 调用工具后结果是纯文本 JSON，而不是对象或 MCP 内容块
+
+本插件是纯 DSH Plugin，不需要注册 MCP Server，也不需要启动 `src/index.js` 之类的 MCP 进程。
 
 ## 开发检查
 
