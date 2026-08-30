@@ -50,7 +50,7 @@ window.__ModuleLoader__.load({
       cardTitle: "HTTP Request",
       cardDesc: "Configure credential whitelist prefixes and return limits for the http_request tool.",
       credentialPrefixes: "Credential Whitelist Prefixes",
-      credentialPrefixesHint: "Only targets starting with an allowed prefix can be read from Credential Manager.",
+      credentialPrefixesHint: "Only targets starting with an allowed prefix can be read from the OS credential store.",
       defaultMaxChars: "Default Max Characters",
       defaultMaxCharsHint: "Default value when maxChars is not provided.",
       maxCharsLimit: "Max Characters Limit",

@@ -11,7 +11,7 @@
 - 支持请求 headers、query、JSON 或文本 body
 - 支持直连、系统代理和手动 HTTP(S) 代理
 - 支持超时、响应截断、响应头展示和完整响应保存
-- 支持 Windows Credential Manager 凭据引用
+- 支持凭据引用：Windows 使用 Credential Manager，Linux 使用 pass
 - 支持 DSH Settings 配置 Credential Manager 白名单
 - 注册 `http-request-tool` skill，自动介绍工具和白名单配置方式
 - 所有工具结果均返回纯文本 JSON 字符串
@@ -93,7 +93,21 @@ $env:HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES = "newapi/,openclaw/,upstreamops/"
 
 优先级为：DSH Settings > 环境变量 > 内置默认值。
 
-只有 target 以允许的前缀开头时，插件才会访问 Windows Credential Manager。未通过白名单的请求会返回 JSON 错误，不会读取或发送秘密。
+只有 target 以允许的前缀开头时，插件才会读取凭据后端。未通过白名单的请求会返回 JSON 错误，不会读取或发送秘密。
+
+## Linux 凭据后端
+
+`target` 的解析方式按平台自动分发：
+
+- **Windows**：读取 Credential Manager，`target` 即凭据目标名。
+- **Linux**：只支持 [pass](https://www.passwordstore.org)，执行 `pass show <target>`，取输出第一行。需要已安装 pass 并初始化密码存储：
+
+  ```bash
+  pass init <gpg-id>
+  pass insert newapi/mykey   # 第一行即注入的秘密
+  ```
+
+两个平台共用同一套 `credentialPrefixes` 白名单校验；target 不在密码存储中时，错误信息会带出 `pass show` 的原始输出。`target` 不允许包含 `..` 路径段。
 
 ## 安装教程
 

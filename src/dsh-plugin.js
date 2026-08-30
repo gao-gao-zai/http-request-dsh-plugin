@@ -87,14 +87,49 @@ function getReturnLimits(settings) {
 
 function assertCredentialTarget(target, prefixes) {
   if (!target || typeof target !== "string") throw new Error("Credential target is required.");
+  if (target.split(/[\\/]/).includes("..")) throw new Error("Credential target must not contain '..' path segments: " + target);
   if (!prefixes.some((prefix) => target.startsWith(prefix))) {
     throw new Error("Credential target is not allowed: " + target + ". Allowed prefixes: " + prefixes.join(", "));
   }
 }
 
-async function readCredential(target, prefixes) {
-  assertCredentialTarget(target, prefixes);
-  if (process.platform !== "win32") throw new Error("Windows Credential Manager references are only supported on Windows.");
+function runCommand(command, args, options) {
+  const timeoutMs = Math.max(1, Number(options?.timeoutMs) || 15000);
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(command, args, {
+        env: options?.env ? { ...process.env, ...options.env } : process.env,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      resolve({ ok: false, code: null, error, stdout: "", stderr: "" });
+      return;
+    }
+    let stdout = ""; let stderr = ""; let settled = false;
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ ok: false, code: null, error: new Error("Command timed out after " + timeoutMs + "ms: " + command), stdout, stderr });
+    }, timeoutMs);
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(payload);
+    };
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", (error) => finish({ ok: false, code: null, error, stdout, stderr }));
+    child.on("close", (code) => finish({ ok: code === 0, code, error: null, stdout, stderr }));
+  });
+}
+
+function firstLine(text) {
+  return String(text || "").split(/\r?\n/)[0] || "";
+}
+
+async function readWindowsCredential(target) {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "$target = $env:HTTP_REQUEST_MCP_CREDENTIAL_TARGET",
@@ -120,19 +155,37 @@ async function readCredential(target, prefixes) {
     "  [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Text.Encoding]::Unicode.GetString($bytes).TrimEnd([char]0)))",
     "} finally { if ($ptr -ne [IntPtr]::Zero) { [CredMan]::CredFree($ptr) } }",
   ].join("\n");
-  const result = await new Promise((resolve, reject) => {
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-      env: { ...process.env, HTTP_REQUEST_MCP_CREDENTIAL_TARGET: target }, windowsHide: true,
-    });
-    let stdout = ""; let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve(stdout) : reject(new Error(stderr.trim() || "Credential lookup failed: " + code)));
+  const result = await runCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+    env: { HTTP_REQUEST_MCP_CREDENTIAL_TARGET: target },
+    timeoutMs: 30000,
   });
-  const encoded = String(result).trim().split(/\r?\n/).filter(Boolean).at(-1);
+  if (!result.ok) {
+    if (result.error) throw new Error("Credential lookup failed: " + (result.error.message || result.error.code || "spawn error"));
+    throw new Error(String(result.stderr || "").trim() || "Credential lookup failed with exit code " + result.code);
+  }
+  const encoded = result.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
   if (!encoded) throw new Error("Credential returned no secret: " + target);
   return Buffer.from(encoded, "base64").toString("utf8");
+}
+
+async function readLinuxCredential(target) {
+  const pass = await runCommand("pass", ["show", target]);
+  if (pass.error?.code === "ENOENT") {
+    throw new Error("pass is not installed or not on PATH. Install pass (https://www.passwordstore.org) to use credential references on Linux.");
+  }
+  if (!pass.ok) {
+    throw new Error("pass show failed for " + target + ": " + (firstLine(pass.stderr) || pass.error?.message || "exit code " + pass.code));
+  }
+  const secret = firstLine(pass.stdout).trim();
+  if (!secret) throw new Error("pass show returned no entry for " + target);
+  return secret;
+}
+
+async function readCredential(target, prefixes) {
+  assertCredentialTarget(target, prefixes);
+  if (process.platform === "win32") return readWindowsCredential(target);
+  if (process.platform === "linux") return readLinuxCredential(target);
+  throw new Error("Credential references are supported on Windows and Linux only; current platform: " + process.platform);
 }
 
 async function applyCredentials(input, prefixes) {
@@ -202,7 +255,7 @@ export function apply(ctx, entryConfig) {
 
   const tool = {
     name: "http_request",
-    description: "Send one HTTP(S) request directly from DSH. Always returns one plain JSON string. Credential whitelist: Settings > Plugins > http-request-mcp. Windows Credential Manager secrets can be injected via headersFromCredential, queryFromCredential, and bodyFromCredential; see each parameter for its exact object shape.",
+    description: "Send one HTTP(S) request directly from DSH. Always returns one plain JSON string. Credential whitelist: Settings > Plugins > http-request-mcp. OS credential store secrets (Windows Credential Manager on Windows; pass on Linux) can be injected via headersFromCredential, queryFromCredential, and bodyFromCredential; see each parameter for its exact object shape.",
     parameters: {
       type: "object",
       properties: {
@@ -210,12 +263,12 @@ export function apply(ctx, entryConfig) {
         url: { type: "string" }, headers: { type: "object", additionalProperties: true, default: {} }, query: { type: "object", additionalProperties: true, default: {} }, body: {},
         headersFromCredential: {
           type: "array",
-          description: "Windows Credential Manager references to inject as request headers. Each entry reads the secret at `target` and sets header `header` to (prefix||\"\") + secret + (suffix||\"\").",
+          description: "OS credential store references to inject as request headers. Each entry reads the secret at `target` and sets header `header` to (prefix||\"\") + secret + (suffix||\"\").",
           items: {
             type: "object",
             additionalProperties: true,
             properties: {
-              target: { type: "string", description: "Credential Manager target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes)." },
+              target: { type: "string", description: "Credential target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes). On Windows it is a Credential Manager target; on Linux it is a pass entry name (pass show <target>)." },
               header: { type: "string", description: "Header name to set, e.g. \"Authorization\"." },
               prefix: { type: "string", description: "Optional literal prepended to the secret, e.g. \"Bearer \"." },
               suffix: { type: "string", description: "Optional literal appended to the secret." },
@@ -225,12 +278,12 @@ export function apply(ctx, entryConfig) {
         },
         queryFromCredential: {
           type: "array",
-          description: "Windows Credential Manager references to inject as query parameters. Each entry reads the secret at `target` and sets query parameter `name` to (prefix||\"\") + secret + (suffix||\"\").",
+          description: "OS credential store references to inject as query parameters. Each entry reads the secret at `target` and sets query parameter `name` to (prefix||\"\") + secret + (suffix||\"\").",
           items: {
             type: "object",
             additionalProperties: true,
             properties: {
-              target: { type: "string", description: "Credential Manager target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes)." },
+              target: { type: "string", description: "Credential target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes). On Windows it is a Credential Manager target; on Linux it is a pass entry name (pass show <target>)." },
               name: { type: "string", description: "Query parameter name to set, e.g. \"api_key\"." },
               prefix: { type: "string", description: "Optional literal prepended to the secret." },
               suffix: { type: "string", description: "Optional literal appended to the secret." },
@@ -240,12 +293,12 @@ export function apply(ctx, entryConfig) {
         },
         bodyFromCredential: {
           type: "array",
-          description: "Windows Credential Manager references to inject into the request body. Each entry reads the secret at `target` and sets the JSON value at `path` (an array of keys) to (prefix||\"\") + secret + (suffix||\"\").",
+          description: "OS credential store references to inject into the request body. Each entry reads the secret at `target` and sets the JSON value at `path` (an array of keys) to (prefix||\"\") + secret + (suffix||\"\").",
           items: {
             type: "object",
             additionalProperties: true,
             properties: {
-              target: { type: "string", description: "Credential Manager target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes)." },
+              target: { type: "string", description: "Credential target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes). On Windows it is a Credential Manager target; on Linux it is a pass entry name (pass show <target>)." },
               path: { type: "array", items: { type: "string" }, description: "Non-empty array of keys locating where to set the secret in the body, e.g. [\"auth\", \"apiKey\"]." },
               prefix: { type: "string", description: "Optional literal prepended to the secret." },
               suffix: { type: "string", description: "Optional literal appended to the secret." },
@@ -306,15 +359,20 @@ export function apply(ctx, entryConfig) {
       "",
       "返回限制：单次请求可传 `maxChars`；不传时使用 Settings 的 `defaultMaxChars`。在 **Settings > Plugins > http-request-mcp** 中修改 `defaultMaxChars` 和 `maxCharsLimit` 可配置默认返回长度与人工上限。`maxCharsLimit` 默认 200000，内部绝对上限为 1000000。指定 `outputFile` 时，完整响应仍会保存到文件。",
       "",
-      "支持 `method`、`url`、`headers`、`query`、`body`、`proxy`、`timeoutMs`、`showHeaders`、`maxChars`、`outputFile`，以及 Windows Credential Manager 的 `headersFromCredential`、`queryFromCredential`、`bodyFromCredential`。",
+      "支持 `method`、`url`、`headers`、`query`、`body`、`proxy`、`timeoutMs`、`showHeaders`、`maxChars`、`outputFile`，以及凭据注入参数 `headersFromCredential`、`queryFromCredential`、`bodyFromCredential`。",
       "",
-      "## 凭据注入格式（Windows Credential Manager）",
+      "## 凭据注入格式",
       "",
-      "三个参数都是对象数组，每个对象从 `target`（Credential Manager 目标名，必须通过白名单前缀校验）读取秘密，并把 `(prefix||\"\") + 秘密 + (suffix||\"\")` 写入指定位置；`prefix`/`suffix` 可选，用于拼接如 `Bearer ` 这类字面量。",
+      "三个参数都是对象数组，每个对象从 `target`（凭据目标名，必须通过白名单前缀校验）读取秘密，并把 `(prefix||\"\") + 秘密 + (suffix||\"\")` 写入指定位置；`prefix`/`suffix` 可选，用于拼接如 `Bearer ` 这类字面量。",
       "",
       "- `headersFromCredential`：`{ target, header, prefix?, suffix? }`，把秘密写入名为 `header` 的请求头（如 `\"Authorization\"`）。",
       "- `queryFromCredential`：`{ target, name, prefix?, suffix? }`，把秘密写入名为 `name` 的查询参数（如 `\"api_key\"`）。",
       "- `bodyFromCredential`：`{ target, path, prefix?, suffix? }`，`path` 为非空字符串数组，表示写入请求体的 JSON 键路径（如 `[\"auth\",\"apiKey\"]`）。",
+      "",
+      "## 凭据后端（按平台）",
+      "",
+      "- **Windows**：读取 Credential Manager，`target` 即凭据目标名。",
+      "- **Linux**：只支持 `pass`，执行 `pass show <target>`，取输出第一行。写入示例：`pass insert newapi/mykey`。需要已安装 pass 并初始化密码存储（`pass init <gpg-id>`）。",
       "",
       "## 修改凭据白名单",
       "",
@@ -322,7 +380,7 @@ export function apply(ctx, entryConfig) {
       "",
       "也可以使用环境变量 `HTTP_REQUEST_MCP_CREDENTIAL_PREFIXES`，值为逗号分隔的前缀列表。Settings 配置优先于环境变量。",
       "",
-      "只有以允许前缀开头的 Credential Manager target 才能被读取；未通过白名单的请求会返回 JSON 错误，不会读取或发送秘密。",
+      "只有以允许前缀开头的凭据 target 才能被读取（所有平台、所有后端一致）；未通过白名单的请求会返回 JSON 错误，不会读取或发送秘密。",
     ].join("\n"),
   }), "http-request-dsh-plugin: register skill");
 }
