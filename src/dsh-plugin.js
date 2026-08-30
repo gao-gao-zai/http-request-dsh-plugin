@@ -44,6 +44,23 @@ function normalizeHeaders(headers) {
   return result;
 }
 
+function parseJsonContainer(value, fallback) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "string") return value;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed === null || parsed === undefined ? fallback : parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeCredentialRefs(value) {
+  const refs = parseJsonContainer(value, []);
+  if (!Array.isArray(refs)) return [];
+  return refs.map((ref) => parseJsonContainer(ref, {}));
+}
+
 function getPrefixes(settings) {
   try {
     const value = settings?.get(NS);
@@ -119,12 +136,14 @@ async function readCredential(target, prefixes) {
 }
 
 async function applyCredentials(input, prefixes) {
-  const headers = normalizeHeaders(input.headers);
-  for (const ref of input.headersFromCredential || []) headers[String(ref.header)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
-  const query = { ...(input.query || {}) };
-  for (const ref of input.queryFromCredential || []) query[String(ref.name)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
-  let body = input.body;
-  for (const ref of input.bodyFromCredential || []) {
+  const headersInput = parseJsonContainer(input.headers, {});
+  const headers = normalizeHeaders(headersInput);
+  for (const ref of normalizeCredentialRefs(input.headersFromCredential)) headers[String(ref.header)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
+  const queryInput = parseJsonContainer(input.query, {});
+  const query = { ...(queryInput || {}) };
+  for (const ref of normalizeCredentialRefs(input.queryFromCredential)) query[String(ref.name)] = (ref.prefix || "") + await readCredential(ref.target, prefixes) + (ref.suffix || "");
+  let body = parseJsonContainer(input.body, input.body);
+  for (const ref of normalizeCredentialRefs(input.bodyFromCredential)) {
     if (!Array.isArray(ref.path) || !ref.path.length) throw new Error("bodyFromCredential.path must be a non-empty string array.");
     body = body && typeof body === "object" && !Array.isArray(body) ? structuredClone(body) : {};
     let cursor = body;
@@ -183,15 +202,57 @@ export function apply(ctx, entryConfig) {
 
   const tool = {
     name: "http_request",
-    description: "Send one HTTP(S) request directly from DSH. Always returns one plain JSON string. Credential whitelist: Settings > Plugins > http-request-mcp.",
+    description: "Send one HTTP(S) request directly from DSH. Always returns one plain JSON string. Credential whitelist: Settings > Plugins > http-request-mcp. Windows Credential Manager secrets can be injected via headersFromCredential, queryFromCredential, and bodyFromCredential; see each parameter for its exact object shape.",
     parameters: {
       type: "object",
       properties: {
         method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"], default: "GET" },
         url: { type: "string" }, headers: { type: "object", additionalProperties: true, default: {} }, query: { type: "object", additionalProperties: true, default: {} }, body: {},
-        headersFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
-        queryFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
-        bodyFromCredential: { type: "array", items: { type: "object", additionalProperties: true }, default: [] },
+        headersFromCredential: {
+          type: "array",
+          description: "Windows Credential Manager references to inject as request headers. Each entry reads the secret at `target` and sets header `header` to (prefix||\"\") + secret + (suffix||\"\").",
+          items: {
+            type: "object",
+            additionalProperties: true,
+            properties: {
+              target: { type: "string", description: "Credential Manager target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes)." },
+              header: { type: "string", description: "Header name to set, e.g. \"Authorization\"." },
+              prefix: { type: "string", description: "Optional literal prepended to the secret, e.g. \"Bearer \"." },
+              suffix: { type: "string", description: "Optional literal appended to the secret." },
+            },
+          },
+          default: [],
+        },
+        queryFromCredential: {
+          type: "array",
+          description: "Windows Credential Manager references to inject as query parameters. Each entry reads the secret at `target` and sets query parameter `name` to (prefix||\"\") + secret + (suffix||\"\").",
+          items: {
+            type: "object",
+            additionalProperties: true,
+            properties: {
+              target: { type: "string", description: "Credential Manager target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes)." },
+              name: { type: "string", description: "Query parameter name to set, e.g. \"api_key\"." },
+              prefix: { type: "string", description: "Optional literal prepended to the secret." },
+              suffix: { type: "string", description: "Optional literal appended to the secret." },
+            },
+          },
+          default: [],
+        },
+        bodyFromCredential: {
+          type: "array",
+          description: "Windows Credential Manager references to inject into the request body. Each entry reads the secret at `target` and sets the JSON value at `path` (an array of keys) to (prefix||\"\") + secret + (suffix||\"\").",
+          items: {
+            type: "object",
+            additionalProperties: true,
+            properties: {
+              target: { type: "string", description: "Credential Manager target name; must start with an allowed prefix (Settings > Plugins > http-request-mcp > credentialPrefixes)." },
+              path: { type: "array", items: { type: "string" }, description: "Non-empty array of keys locating where to set the secret in the body, e.g. [\"auth\", \"apiKey\"]." },
+              prefix: { type: "string", description: "Optional literal prepended to the secret." },
+              suffix: { type: "string", description: "Optional literal appended to the secret." },
+            },
+          },
+          default: [],
+        },
         proxy: { type: "string", default: "none" }, timeoutMs: { type: "integer", default: 30000 }, showHeaders: { type: "boolean", default: false },
         maxChars: { type: "integer" }, maxResponseBytes: { type: "integer" }, outputFile: { type: "string", default: "" },
       },
@@ -246,6 +307,14 @@ export function apply(ctx, entryConfig) {
       "返回限制：单次请求可传 `maxChars`；不传时使用 Settings 的 `defaultMaxChars`。在 **Settings > Plugins > http-request-mcp** 中修改 `defaultMaxChars` 和 `maxCharsLimit` 可配置默认返回长度与人工上限。`maxCharsLimit` 默认 200000，内部绝对上限为 1000000。指定 `outputFile` 时，完整响应仍会保存到文件。",
       "",
       "支持 `method`、`url`、`headers`、`query`、`body`、`proxy`、`timeoutMs`、`showHeaders`、`maxChars`、`outputFile`，以及 Windows Credential Manager 的 `headersFromCredential`、`queryFromCredential`、`bodyFromCredential`。",
+      "",
+      "## 凭据注入格式（Windows Credential Manager）",
+      "",
+      "三个参数都是对象数组，每个对象从 `target`（Credential Manager 目标名，必须通过白名单前缀校验）读取秘密，并把 `(prefix||\"\") + 秘密 + (suffix||\"\")` 写入指定位置；`prefix`/`suffix` 可选，用于拼接如 `Bearer ` 这类字面量。",
+      "",
+      "- `headersFromCredential`：`{ target, header, prefix?, suffix? }`，把秘密写入名为 `header` 的请求头（如 `\"Authorization\"`）。",
+      "- `queryFromCredential`：`{ target, name, prefix?, suffix? }`，把秘密写入名为 `name` 的查询参数（如 `\"api_key\"`）。",
+      "- `bodyFromCredential`：`{ target, path, prefix?, suffix? }`，`path` 为非空字符串数组，表示写入请求体的 JSON 键路径（如 `[\"auth\",\"apiKey\"]`）。",
       "",
       "## 修改凭据白名单",
       "",
